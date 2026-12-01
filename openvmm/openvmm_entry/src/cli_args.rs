@@ -1573,19 +1573,10 @@ impl Options {
         Ok(())
     }
 
-    /// Validates isolation-specific command-line option combinations.
+    /// Rejects isolation options that command-line conversion cannot honor.
     pub fn validate_isolation_options(&self) -> anyhow::Result<()> {
         if self.snp_restricted_injection && !matches!(self.isolation, Some(IsolationCli::Snp)) {
             anyhow::bail!("--snp-restricted-injection requires --isolation snp");
-        }
-        if self.snp_restricted_injection
-            && self
-                .hypervisor
-                .as_deref()
-                .and_then(|value| value.split(':').next())
-                != Some("mshv")
-        {
-            anyhow::bail!("--snp-restricted-injection requires --hypervisor mshv");
         }
         if self.snp_restricted_injection
             && (self.uefi.is_some()
@@ -1595,23 +1586,16 @@ impl Options {
         {
             anyhow::bail!("--snp-restricted-injection requires Linux direct boot");
         }
-        if matches!(self.isolation, Some(IsolationCli::Snp)) {
-            if self.uefi.is_some() {
-                anyhow::bail!("SNP isolation currently only supports Linux direct boot");
-            }
-            if self.memory.hugepages
-                || self
-                    .numa
-                    .as_ref()
-                    .is_some_and(|nodes| nodes.iter().any(|node| node.memory.hugepages))
-            {
-                anyhow::bail!("SNP isolation currently does not support hugetlb memory");
-            }
+        // The SNP chipset does not expose the requested framebuffer.
+        if matches!(self.isolation, Some(IsolationCli::Snp))
+            && (self.gfx || self.vtl2_gfx || self.vnc.vnc)
+        {
+            anyhow::bail!("SNP isolation currently does not support display output");
         }
         Ok(())
     }
 
-    /// Validates VM options before resource construction or other side effects.
+    /// Checks for lost CLI intent before resource construction or other side effects.
     pub fn validate_vm_options(&self) -> anyhow::Result<()> {
         self.validate_isolation_options()?;
         self.validate_igvm_options()?;
@@ -6185,42 +6169,6 @@ mod tests {
     }
 
     #[test]
-    fn test_isolation_options_reject_snp_uefi() {
-        let opt = Options::try_parse_from(["openvmm", "--isolation", "snp", "--uefi"]).unwrap();
-
-        assert_eq!(
-            opt.validate_isolation_options().unwrap_err().to_string(),
-            "SNP isolation currently only supports Linux direct boot"
-        );
-    }
-
-    #[test]
-    fn test_isolation_options_reject_snp_hugepages() {
-        for args in [
-            vec![
-                "openvmm",
-                "--isolation",
-                "snp",
-                "--memory",
-                "size=1G,hugepages=on",
-            ],
-            vec![
-                "openvmm",
-                "--isolation",
-                "snp",
-                "--numa",
-                "size=1G,hugepages=on",
-            ],
-        ] {
-            let opt = Options::try_parse_from(args).unwrap();
-            assert_eq!(
-                opt.validate_isolation_options().unwrap_err().to_string(),
-                "SNP isolation currently does not support hugetlb memory"
-            );
-        }
-    }
-
-    #[test]
     fn test_restricted_injection_requires_snp() {
         let opt = Options::try_parse_from(["openvmm", "--snp-restricted-injection"]).unwrap();
 
@@ -6229,63 +6177,25 @@ mod tests {
             "--snp-restricted-injection requires --isolation snp"
         );
 
-        let opt = Options::try_parse_from([
-            "openvmm",
-            "--isolation",
-            "snp",
-            "--snp-restricted-injection",
-            "--memory",
-            "thp=off",
-        ])
-        .unwrap();
-        assert_eq!(
-            opt.validate_isolation_options().unwrap_err().to_string(),
-            "--snp-restricted-injection requires --hypervisor mshv"
-        );
-
-        let opt = Options::try_parse_from([
-            "openvmm",
-            "--hypervisor",
-            "mshv",
-            "--isolation",
-            "snp",
-            "--snp-restricted-injection",
-            "--memory",
-            "thp=off",
-        ])
-        .unwrap();
-        opt.validate_isolation_options().unwrap();
-
-        let opt = Options::try_parse_from([
-            "openvmm",
-            "--hypervisor",
-            "mshv",
-            "--isolation",
-            "snp",
-            "--snp-restricted-injection",
-            "--pcat",
-        ])
-        .unwrap();
-        assert_eq!(
-            opt.validate_isolation_options().unwrap_err().to_string(),
-            "--snp-restricted-injection requires Linux direct boot"
-        );
-
-        let opt = Options::try_parse_from([
-            "openvmm",
-            "--hypervisor",
-            "mshv",
-            "--isolation",
-            "snp",
-            "--snp-restricted-injection",
-            "--restore-snapshot",
-            "snapshot",
-        ])
-        .unwrap();
-        assert_eq!(
-            opt.validate_isolation_options().unwrap_err().to_string(),
-            "--snp-restricted-injection requires Linux direct boot"
-        );
+        for boot in [
+            vec!["--pcat"],
+            vec!["--uefi"],
+            vec!["--igvm", "firmware=guest.igvm,personality=linux-direct"],
+            vec!["--restore-snapshot", "snapshot"],
+        ] {
+            let mut args = vec![
+                "openvmm",
+                "--isolation",
+                "snp",
+                "--snp-restricted-injection",
+            ];
+            args.extend(boot);
+            let opt = Options::try_parse_from(args).unwrap();
+            assert_eq!(
+                opt.validate_vm_options().unwrap_err().to_string(),
+                "--snp-restricted-injection requires Linux direct boot"
+            );
+        }
     }
 
     #[test]

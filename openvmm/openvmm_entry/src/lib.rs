@@ -2314,61 +2314,7 @@ async fn vm_config_from_command_line(
         );
     }
     resources.serial_driver = Some(serial_driver);
-    validate_snp_config(&cfg)?;
     Ok((cfg, resources))
-}
-
-fn validate_snp_config(cfg: &Config) -> anyhow::Result<()> {
-    if !matches!(
-        cfg.hypervisor.with_isolation,
-        Some(openvmm_defs::config::IsolationType::Snp { .. })
-    ) {
-        return Ok(());
-    }
-
-    if !matches!(
-        cfg.load_mode,
-        LoadMode::Linux { .. } | LoadMode::Igvm { .. }
-    ) {
-        anyhow::bail!("SNP isolation currently only supports Linux direct or IGVM boot");
-    }
-    if cfg.hypervisor.with_vtl2.is_some() {
-        anyhow::bail!("SNP isolation currently does not support VTL2");
-    }
-    if cfg.vmbus.is_some() || cfg.vtl2_vmbus.is_some() || !cfg.vmbus_devices.is_empty() {
-        anyhow::bail!("SNP isolation currently does not support VMBus devices");
-    }
-
-    let only_supported_chipset_devices = cfg.chipset_devices.iter().all(|device| {
-        matches!(
-            device.resource.id(),
-            "serial_16550"
-                | "pic"
-                | "pit"
-                | "generic-ioapic"
-                | "hyperv_power_management"
-                | "missing-dev"
-        )
-    });
-    let only_virtio_pcie_devices = cfg
-        .pcie_devices
-        .iter()
-        .all(|device| device.resource.id() == "virtio");
-    if !cfg.floppy_disks.is_empty()
-        || !cfg.ide_disks.is_empty()
-        || !cfg.virtio_devices.is_empty()
-        || !only_virtio_pcie_devices
-        || !cfg.vpci_devices.is_empty()
-        || !only_supported_chipset_devices
-        || !cfg.pci_chipset_devices.is_empty()
-    {
-        anyhow::bail!("SNP isolation currently only supports virtio devices");
-    }
-    if cfg.framebuffer.is_some() || cfg.vga_firmware.is_some() || cfg.debugger_rpc.is_some() {
-        anyhow::bail!("SNP isolation currently does not support this VM configuration");
-    }
-
-    Ok(())
 }
 
 /// Gets the terminal to use for externally launched console windows.
@@ -2948,14 +2894,12 @@ async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32
 async fn run_control_inner(
     driver: &DefaultDriver,
     mesh_slot: &mut Option<VmmMesh>,
-    mut opt: Options,
+    opt: Options,
 ) -> anyhow::Result<i32> {
     let hypervisor = match &opt.hypervisor {
         Some(name) => openvmm_helpers::hypervisor::hypervisor_resource(name)?,
         None => openvmm_helpers::hypervisor::choose_hypervisor()?,
     };
-    // Keep general validation tied to the selected backend, including auto.
-    opt.hypervisor = Some(hypervisor.id().to_owned());
     let mesh = mesh_slot.as_ref().unwrap();
     let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
 
@@ -3315,10 +3259,180 @@ impl InspectMut for DiagInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chipset_resources::hyperv_guest_watchdog::HyperVGuestWatchdogDeviceHandle;
     use clap::Parser;
     use std::fs::File;
     use test_with_tracing::test;
     use vm_resource::ResourceId;
+    use vm_resource::kind::ChipsetDeviceHandleKind;
+
+    #[test]
+    fn snp_restricted_injection_reaches_linux_config_without_backend_policy() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let kernel = dir.path().join("kernel");
+            let initrd = dir.path().join("initrd");
+            File::create(&kernel).unwrap();
+            File::create(&initrd).unwrap();
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+
+            for backend in [None, Some("kvm")] {
+                let mut args = vec![
+                    "openvmm",
+                    "--single-process",
+                    "--kernel",
+                    kernel.to_str().unwrap(),
+                    "--initrd",
+                    initrd.to_str().unwrap(),
+                    "--isolation",
+                    "snp",
+                    "--snp-restricted-injection",
+                ];
+                if let Some(backend) = backend {
+                    args.extend(["--hypervisor", backend]);
+                }
+                let opt = Options::try_parse_from(args).unwrap();
+                let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    config.load_mode,
+                    LoadMode::Linux {
+                        isolation: openvmm_defs::config::LinuxIsolationConfig::Snp {
+                            restricted_injection: true
+                        },
+                        ..
+                    }
+                ));
+            }
+            mesh.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn snp_hugepage_requests_reach_memory_config() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let kernel = dir.path().join("kernel");
+            let initrd = dir.path().join("initrd");
+            File::create(&kernel).unwrap();
+            File::create(&initrd).unwrap();
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+
+            for (memory, expected_nodes) in [
+                (vec!["--memory", "size=1G,hugepages=on,hugepage_size=2M"], 1),
+                (
+                    vec![
+                        "--numa",
+                        "size=1G,thp=on",
+                        "--numa",
+                        "size=1G,hugepages=on,hugepage_size=2M",
+                    ],
+                    2,
+                ),
+            ] {
+                let mut args = vec![
+                    "openvmm",
+                    "--single-process",
+                    "--kernel",
+                    kernel.to_str().unwrap(),
+                    "--initrd",
+                    initrd.to_str().unwrap(),
+                    "--hypervisor",
+                    "mshv",
+                    "--isolation",
+                    "snp",
+                ];
+                args.extend(memory);
+                let opt = Options::try_parse_from(args).unwrap();
+                let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                    .await
+                    .unwrap();
+                let nodes = &config.numa.nodes;
+                assert_eq!(nodes.len(), expected_nodes);
+                let huge = nodes.last().unwrap().mem.as_ref().unwrap();
+                assert!(huge.hugepages);
+                assert_eq!(huge.hugepage_size, Some(2 * 1024 * 1024));
+                assert!(!huge.transparent_hugepages);
+                if nodes.len() == 2 {
+                    let normal = nodes[0].mem.as_ref().unwrap();
+                    assert!(!normal.hugepages);
+                    assert!(normal.transparent_hugepages);
+                }
+            }
+            mesh.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn snp_watchdog_reaches_device_config() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let kernel = dir.path().join("kernel");
+            let initrd = dir.path().join("initrd");
+            File::create(&kernel).unwrap();
+            File::create(&initrd).unwrap();
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--single-process",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--initrd",
+                initrd.to_str().unwrap(),
+                "--isolation",
+                "snp",
+                "--guest-watchdog",
+            ])
+            .unwrap();
+            let (config, _) = vm_config_from_command_line(driver, &mesh, &opt)
+                .await
+                .unwrap();
+            assert!(config.chipset_devices.iter().any(|device| {
+                device.resource.id()
+                    == <HyperVGuestWatchdogDeviceHandle as ResourceId<ChipsetDeviceHandleKind>>::ID
+            }));
+            mesh.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn snp_display_error_precedes_disk_creation() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let kernel = dir.path().join("kernel");
+            let initrd = dir.path().join("initrd");
+            let output = dir.path().join("disk.img");
+            File::create(&kernel).unwrap();
+            File::create(&initrd).unwrap();
+            let disk = format!("file:{};create=1M,pcie_port=disk", output.display());
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--single-process",
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--initrd",
+                initrd.to_str().unwrap(),
+                "--isolation",
+                "snp",
+                "--vnc",
+                "--virtio-blk",
+                &disk,
+            ])
+            .unwrap();
+            let err = vm_config_from_command_line(driver, &mesh, &opt)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                err.to_string(),
+                "SNP isolation currently does not support display output"
+            );
+            assert!(!output.exists());
+            mesh.shutdown().await;
+        });
+    }
 
     /// The same boot flags give the same ACPI power button with and without
     /// `--restore-snapshot`.

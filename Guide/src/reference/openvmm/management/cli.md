@@ -110,9 +110,11 @@ describes the source definitions.
   For SNP Linux-direct IGVM images, see
   [SEV-SNP IGVM Boot](../../devices/firmware/linux_direct.md#sev-snp-igvm-boot).
 
-  SNP does not support UEFI, VTL2, or hugetlb-backed memory. In addition to
-  the minimal emulated chipset and serial console, optional devices are
-  limited to virtio devices attached through PCIe.
+  SNP does not support UEFI or VTL2. Explicit huge-page requests use the
+  existing memory and backend paths and can fail there; not all page sizes
+  are necessarily supported. Transparent Huge Page behavior is unchanged.
+  Device support is determined by existing backend, device-construction,
+  and memory-mapping checks; SNP display requests remain unsupported.
 
   A minimal MSHV IGVM invocation is:
 
