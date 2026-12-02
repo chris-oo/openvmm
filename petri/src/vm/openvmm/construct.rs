@@ -746,7 +746,6 @@ impl PetriVmConfigOpenVmm {
             floppy_disks: vec![],
             ide_disks,
             pcie_root_complexes: vec![],
-            pcie_ecam_below_4gb: false,
             pcie_devices,
             pcie_switches: vec![],
             pcie_generic_initiators: vec![],

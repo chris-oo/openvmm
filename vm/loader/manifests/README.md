@@ -92,8 +92,7 @@ UEFI memory map, calls `ExitBootServices`, and enters the kernel. Linux finds
 everything through the UEFI tables, so the image has no zero page.
 
 Linux on SNP reads SMBIOS only after an EFI boot. Its SMBIOS BIOS date lets
-Linux accept a PCIe ECAM above 4 GiB, so the image does not need
-`--pcie-ecam-below-4gb`.
+Linux accept a PCIe ECAM above 4 GiB.
 
 The required `memory_acceptance` field is `"lazy"` or `"eager"`. With
 `"eager"`, the shim accepts all RAM before it calls the EFI stub. With
